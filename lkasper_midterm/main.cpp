@@ -1,821 +1,607 @@
 /*
- * Name: Lauren M Kasper
- * Assignment: BIEN 4280 Midterm - BMM150 Magnetometer
- * Date: 11/16/2026
- * Overview:
- * 1. Initialize the BMM150 and verify its Chip ID over I2C (inside the
- *    'magnometer' thread).
- * 2. Read X, Y, and Z magnetic-field measurements every 100 ms.
- * 3. Calculate an eight-point compass direction and control blue/green LEDs.
- * 4. Monitor the Z-axis relative to a horizontal startup calibration and
- *    blink the red LED when the reading changes beyond a threshold.
- *
- * SIMPLIFIED CALIBRATION (one guided step):
- *   a) Hold the board flat and still for ~2 s  -> Z baseline for tilt.
- *   b) Rotate the board slowly, flat, one full circle -> X/Y offsets.
- *      It finishes by itself once no new min/max appears for 3 s.
- * LED feedback during calibration:
- *   green blinking = hold still, blue blinking = rotate,
- *   3 green blinks = success, long red = a step failed.
- */
+Name: Lauren M Kasper
+Assignment: Midterm - BMM150 Magnometer
+Date: 12/02/26
+Overview:
+- Thread "magnometer": handshake with the BMM150 over I2C (verify Chip ID 0x32),
+  then read X, Y, Z magnetic field data every 100ms
+- Thread "compass": turn X/Y into a heading, drive blue LED (North) and green LED
+  (South) with PWM brightness, print the direction incl. half directions (NE, SW...)
+- Thread "tilt": compare Z to a "normal" (flat) baseline; if the board is tilted
+  up, blink the red LED and warn the user in the terminal until it is flat again
+*/
 
 #include "mbed.h"
 #include "USBSerial.h"
-#include <cmath>
-#include <cstdint>
+#include <math.h>
+#include <string.h>
 
-// BMM150's 7-bit I2C address is 0x10.
-// Mbed expects the address shifted left by one bit.
-#define BMM150_ADDR (0x10 << 1)
+// ---------------------------------------------------------------------------
+// Pin definitions (from BLE Sense Rev2 full pinout)
+// ---------------------------------------------------------------------------
+#define SDA_PIN      P0_14   // SDA1 - shared internal sensor bus
+#define SCL_PIN      P0_15   // SCL1 - shared internal sensor bus
+#define SENSOR_PWR   P0_22   // powers BMI270, BMM150, LPS22HB, HS3003
+#define I2C_PULLUP   P1_0    // enables the I2C pull-up resistors
+#define LED_RED_PIN  P0_24
+#define LED_GRN_PIN  P0_16
+#define LED_BLU_PIN  P0_6    // Mbed pin names have no leading zero (P0_6, not P0_06)
 
-// I2C pins.
-#define SDA_PIN P0_14
-#define SCL_PIN P0_15
+// ---------------------------------------------------------------------------
+// BMM150 registers (from Bosch BMM150 datasheet, section 5)
+// ---------------------------------------------------------------------------
+#define BMM150_ADDR        (0x10 << 1) // 7-bit address 0x10 (CSB = SDO = GND), shifted for Mbed
+#define BMM150_CHIP_ID_REG 0x40        // Chip ID register
+#define BMM150_CHIP_ID     0x32        // expected Chip ID value
+#define BMM150_DATA_X_LSB  0x42        // first data register (0x42 - 0x49 = X, Y, Z, RHALL)
+#define BMM150_POWER_REG   0x4B        // bit0 = power control bit (suspend -> sleep)
+#define BMM150_OPMODE_REG  0x4C        // data rate [5:3], opmode [2:1]
+#define BMM150_REP_XY_REG  0x51        // number of XY repetitions
+#define BMM150_REP_Z_REG   0x52        // number of Z repetitions
 
-// BMM150 register addresses.
-#define CHIP_ID_REG 0x40
-#define POWER_REG   0x4B
-#define MODE_REG    0x4C
-#define DATA_REG    0x42
-#define XY_REG      0x51
-#define Z_REG       0x52
+#define BMM150_SLEEP_MODE  0x06        // opmode 11b = sleep (bits [2:1])
+#define BMM150_FORCED_MODE 0x02        // opmode 01b = forced: take ONE measurement now
+#define BMM150_SOFT_RESET  0x83        // bits 7 + 1 = soft reset, bit 0 = stay powered
+#define BMM150_MEASURE_MS  15          // regular preset measurement takes ~10ms, give margin
+#define BMM150_REP_XY_REGULAR 0x04     // "regular" preset: 9 XY repetitions
+#define BMM150_REP_Z_REGULAR  0x0E     // "regular" preset: 15 Z repetitions
 
-// The BMM150 should return this chip ID.
-#define EXPECTED_CHIP_ID 0x32
+// ---------------------------------------------------------------------------
+// Event flags -> magnometer thread tells the other threads new data is ready
+// ---------------------------------------------------------------------------
+#define COMPASS_DATA (1 << 0)
+#define TILT_DATA    (1 << 1)
 
-// The LEDs on this board are active-low: LOW turns an LED on.
-#define LED_GREEN (1u << 16)  // P0.16
-#define LED_BLUE  (1u << 6)   // P0.06
-#define LED_RED   (1u << 24)  // P0.24
+// ---------------------------------------------------------------------------
+// Tuning values - adjust these after watching your own board's output
+// ---------------------------------------------------------------------------
+#define SAMPLE_PERIOD_MS     100   // read the sensor every 100ms (rubric)
+#define BASELINE_SAMPLES     20    // 20 samples x 100ms = 2 seconds to learn "flat"
+#define TILT_THRESHOLD       40    // raw Z counts away from flat that means "tilted"
+#define HEADING_OFFSET_DEG   0.0f  // add/subtract to line up 0 deg with real North
+#define CAL_SAMPLES          100   // 100 x 100ms = 10 second calibration spin
+#define MIN_CAL_RADIUS       20    // an axis must swing at least +/-20 counts
+#define MAX_I2C_FAILURES     10    // consecutive failures before we try to re-init
+#define PI_F                 3.14159265f
 
-// nRF52840 GPIO register addresses for port 0.
-#define OUTSET (*(volatile uint32_t*)0x50000508)
-#define OUTCLR (*(volatile uint32_t*)0x5000050C)
-#define DIRSET (*(volatile uint32_t*)0x50000518)
+// ---------------------------------------------------------------------------
+// Hardware objects
+// ---------------------------------------------------------------------------
+USBSerial serial;
+I2C i2c(SDA_PIN, SCL_PIN);
+DigitalOut sensor_power(SENSOR_PWR);
+DigitalOut i2c_pullup(I2C_PULLUP);
 
-// Event flags shared between main and the magnometer thread.
-#define MEASURE_EVENT (1u << 0)   // set by the 100 ms ticker
-#define INIT_SUCCESS  (1u << 1)   // set by the thread when handshake passes
-#define INIT_FAILURE  (1u << 2)   // set by the thread when handshake fails
+PwmOut blue_led(LED_BLU_PIN);   // North
+PwmOut green_led(LED_GRN_PIN);  // South
+DigitalOut red_led(LED_RED_PIN);// tilt warning
 
-// Overflow axis bits (set by read_BMM150 for diagnostics).
-#define OVF_X (1u << 0)
-#define OVF_Y (1u << 1)
-#define OVF_Z (1u << 2)
+// ---------------------------------------------------------------------------
+// Threads (magnometer thread is named "magnometer" per the rubric)
+// ---------------------------------------------------------------------------
+Thread magnometer_thread(osPriorityNormal, OS_STACK_SIZE, nullptr, "magnometer");
+Thread compass_thread(osPriorityNormal, OS_STACK_SIZE, nullptr, "compass");
+Thread tilt_thread(osPriorityNormal, OS_STACK_SIZE, nullptr, "tilt");
 
-// ---------------------------------------------------------------------
-// Settings
-// ---------------------------------------------------------------------
-const uint32_t PWM_PERIOD = 20;              // software PWM steps
-const float HEADING_OFFSET_DEG = 0.0f;       // align board axes with North
-const uint8_t MODE_10HZ = 0x00;              // normal mode, 10 Hz
+// ---------------------------------------------------------------------------
+// Shared data + protection
+// ---------------------------------------------------------------------------
+EventFlags data_flags;
+Mutex print_mutex;   // protects serial printing (same idea as Lab 3)
+Mutex data_mutex;    // protects the shared measurement below
 
-const float FILTER_ALPHA = 0.3f;
-const float DIRECTION_HYSTERESIS_DEG = 8.0f;
+struct MagData {
+    int16_t x;
+    int16_t y;
+    int16_t z;
+};
+MagData latest;                 // newest reading, only touch while holding data_mutex
+volatile bool sensor_ok = false;// true after a successful handshake
 
-// Tilt detection
-const int TILT_THRESHOLD = 60;
-const int TILT_CLEAR_THRESHOLD = 40;
+// ---------------------------------------------------------------------------
+// LED helpers: the RGB LED is ACTIVE LOW (OUTCLR turned them ON in Lab 2),
+// so 100% brightness = PWM duty 0.0 and OFF = duty 1.0
+// ---------------------------------------------------------------------------
+void set_brightness(PwmOut &led, float brightness){
+    if(brightness < 0.0f) brightness = 0.0f;   // clamp to valid range
+    if(brightness > 1.0f) brightness = 1.0f;
+    led.write(1.0f - brightness);
+}
 
-// Z baseline (hold still) step
-const int Z_CAL_SAMPLES = 20;
-const int Z_CAL_MAX_ATTEMPTS = 100;
-const int Z_CAL_MIN_VALID = (Z_CAL_SAMPLES * 3) / 4;   // 75% of readings
+void red_on()  { red_led = 0; }
+void red_off() { red_led = 1; }
 
-// Spin calibration step
-const int SPIN_MAX_TIME_MS = 20000;     // give up after this long
-const int SPIN_MIN_TIME_MS = 6000;      // never finish earlier than this
-const int SPIN_SETTLE_MS = 3000;        // finish after no new min/max for this long
-const int SPIN_EXPAND_TOL = 3;          // counts a min/max must grow to count as "new"
-const int SPIN_MIN_SPAN = 60;           // min (max-min) on BOTH axes to accept
-const int SPIN_MIN_SAMPLES = 20;
+// thread-safe print helper (keeps every thread from talking over each other)
+#define SAFE_PRINT(...) do { print_mutex.lock(); serial.printf(__VA_ARGS__); print_mutex.unlock(); } while(0)
 
-// Stale reads (100 ms each) before the sensor is re-armed (~2 s).
-const int STALE_LIMIT = 20;
+// ---------------------------------------------------------------------------
+// I2C helpers
+// ---------------------------------------------------------------------------
+// write one byte to a BMM150 register. returns true on success
+bool bmm150_write_reg(char reg, char value){
+    char buf[2] = {reg, value};
+    int result = i2c.write(BMM150_ADDR, buf, 2);
+    if(result != 0){
+        SAFE_PRINT("ERROR: I2C write to reg 0x%02X failed: %d\r\n", reg, result);
+        return false;
+    }
+    return true;
+}
 
-// How often the LED thread prints a brightness line.
-const int BRIGHTNESS_LOG_INTERVAL_MS = 500;
+// read 'len' bytes starting at 'reg'. returns true on success
+bool bmm150_read_regs(char reg, char *data, int len){
+    // send register address, keep the bus (repeated start = true)
+    int result = i2c.write(BMM150_ADDR, &reg, 1, true);
+    if(result != 0){
+        SAFE_PRINT("ERROR: I2C address write (reg 0x%02X) failed: %d\r\n", reg, result);
+        i2c.stop(); // release the bus since we asked to keep it
+        return false;
+    }
+    result = i2c.read(BMM150_ADDR, data, len);
+    if(result != 0){
+        SAFE_PRINT("ERROR: I2C read (reg 0x%02X) failed: %d\r\n", reg, result);
+        return false;
+    }
+    return true;
+}
 
-// Print an overflow warning only every Nth overflow so serial isn't flooded.
-const int OVERFLOW_PRINT_EVERY = 50;
+// ---------------------------------------------------------------------------
+// Handshake: wake the sensor, verify the Chip ID, configure for forced-mode reads
+// ---------------------------------------------------------------------------
+bool bmm150_init(){
+    // 1. leave suspend mode -> sleep mode (power control bit = 1)
+    //    Chip ID reads 0x00 while suspended, so this must happen first
+    if(!bmm150_write_reg(BMM150_POWER_REG, 0x01)){
+        return false;
+    }
+    thread_sleep_for(5); // datasheet start-up time from suspend is 3ms
 
-const float PI_VALUE = 3.14159265f;
+    // 2. read and verify the Chip ID
+    char chip_id = 0;
+    if(!bmm150_read_regs(BMM150_CHIP_ID_REG, &chip_id, 1)){
+        return false;
+    }
+    SAFE_PRINT("BMM150 Chip ID read: 0x%02X (expected 0x%02X)\r\n", chip_id, BMM150_CHIP_ID);
 
-// Magnetometer hard-iron offsets (set by calibration).
-float MAG_X_OFFSET = 0.0f;
-float MAG_Y_OFFSET = 0.0f;
+    if(chip_id != BMM150_CHIP_ID){
+        SAFE_PRINT("ERROR: Chip ID mismatch - handshake failed\r\n");
+        return false;
+    }
+    SAFE_PRINT("Handshake OK - BMM150 found\r\n");
 
-// Holds the most recent valid magnetometer readings.
-struct MagnetometerData {
-    int x;
-    int y;
-    int z;
-    bool valid;
+    // 3. soft reset so every register starts from a known state, then wait
+    //    (soft reset keeps the power control bit and lands in sleep mode)
+    if(!bmm150_write_reg(BMM150_POWER_REG, BMM150_SOFT_RESET)) return false;
+    thread_sleep_for(5);
+
+    // 4. set repetitions (regular preset) for less noisy readings
+    if(!bmm150_write_reg(BMM150_REP_XY_REG, BMM150_REP_XY_REGULAR)) return false;
+    if(!bmm150_write_reg(BMM150_REP_Z_REG,  BMM150_REP_Z_REGULAR))  return false;
+
+    // 5. make sure we are in sleep mode (ready for forced measurements)
+    if(!bmm150_write_reg(BMM150_OPMODE_REG, BMM150_SLEEP_MODE)) return false;
+    thread_sleep_for(2);
+
+    // 6. error check: read the control registers back to prove the writes stuck
+    char power = 0, opmode = 0, rep_xy = 0, rep_z = 0;
+    if(!bmm150_read_regs(BMM150_POWER_REG, &power, 1))   return false;
+    if(!bmm150_read_regs(BMM150_OPMODE_REG, &opmode, 1)) return false;
+    if(!bmm150_read_regs(BMM150_REP_XY_REG, &rep_xy, 1)) return false;
+    if(!bmm150_read_regs(BMM150_REP_Z_REG, &rep_z, 1))   return false;
+    SAFE_PRINT("Readback: 0x4B=0x%02X 0x4C=0x%02X 0x51=0x%02X 0x52=0x%02X\r\n",
+               power, opmode, rep_xy, rep_z);
+
+    if((power & 0x01) == 0){
+        SAFE_PRINT("ERROR: power control bit did not stay set\r\n");
+        return false;
+    }
+    return true;
+}
+
+// result of one read attempt - overflow is NOT a communication error,
+// so it gets its own result and does not trigger a sensor re-init
+enum ReadResult {
+    READ_OK,        // good data
+    READ_OVERFLOW,  // I2C worked, but an axis is saturated by a strong field
+    READ_FAILED     // I2C error or data not ready
 };
 
-// ---------------------------------------------------------------------
-// Hardware and RTOS objects
-// ---------------------------------------------------------------------
-I2C i2c(SDA_PIN, SCL_PIN);
-DigitalOut hs_power(P0_22);
-DigitalOut i2c_pullup(P1_0);
-USBSerial serial;
+// which axes overflowed on the last READ_OVERFLOW (e.g. "Y" or "XY")
+char overflow_axes[4] = "";
+char last_overflow_axes[4] = ""; // copy kept for the 5-second summary message
 
-EventFlags measurement_flags;
-Mutex data_mutex;
-Mutex serial_mutex;
+// trigger ONE measurement (forced mode), wait for it, then read X, Y, Z
+// in one burst (datasheet recommends reading 0x42-0x49 at once)
+ReadResult bmm150_read_xyz(MagData &out){
+    static int debug_prints = 0;
 
-Ticker measurement_ticker;
-Ticker pwm_ticker;
+    // forced mode: sensor measures once, then goes back to sleep by itself
+    if(!bmm150_write_reg(BMM150_OPMODE_REG, BMM150_FORCED_MODE)){
+        return READ_FAILED;
+    }
+    thread_sleep_for(BMM150_MEASURE_MS); // wait for the measurement to finish
 
-Thread magnometer(osPriorityNormal, OS_STACK_SIZE, nullptr, "magnometer");
-Thread ledThread;
-Thread tiltThread;
+    char raw[8] = {0};
+    if(!bmm150_read_regs(BMM150_DATA_X_LSB, raw, 8)){
+        return READ_FAILED;
+    }
 
-// Shared data. Access only while holding data_mutex.
-MagnetometerData latest_data = {0, 0, 0, false};
+    // debug: show the first few raw bursts so we can see what the chip sends
+    if(debug_prints < 5){
+        SAFE_PRINT("Raw: %02X %02X %02X %02X %02X %02X %02X %02X\r\n",
+                   raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
+        debug_prints++;
+    }
 
-// Z-axis value measured while the board is horizontal.
-int horizontal_z_baseline = 0;
-// Tilt detection only runs if the Z baseline was captured.
-volatile bool tilt_enabled = false;
+    // error check: data ready bit (0x48 bit 0) should be 1 after a measurement
+    if((raw[6] & 0x01) == 0){
+        SAFE_PRINT("WARNING: data not ready yet\r\n");
+        return READ_FAILED;
+    }
 
-// Which axes overflowed on the most recent rejected read (diagnostics).
-volatile uint8_t last_overflow_axes = 0;
+    // X and Y are 13-bit two's complement: LSB holds bits [4:0] in its top 5 bits
+    // build a 16-bit value then shift right 3 (arithmetic shift keeps the sign)
+    out.x = (int16_t)(((int16_t)raw[1] << 8) | (uint8_t)raw[0]) >> 3;
+    out.y = (int16_t)(((int16_t)raw[3] << 8) | (uint8_t)raw[2]) >> 3;
+    // Z is 15-bit two's complement: LSB holds bits [6:0] in its top 7 bits -> shift 1
+    out.z = (int16_t)(((int16_t)raw[5] << 8) | (uint8_t)raw[4]) >> 1;
 
-// PWM values shared with the PWM ticker interrupt.
-volatile uint32_t pwm_count = 0;
-volatile uint32_t blue_on_counts = 0;
-volatile uint32_t green_on_counts = 0;
+    // overflow check: the sensor writes -4096 (X/Y) or -16384 (Z) on purpose
+    // when an axis is saturated by a field much stronger than Earth's.
+    // record WHICH axis so the user can see it (printing is done by the caller)
+    int n = 0;
+    if(out.x == -4096)  overflow_axes[n++] = 'X';
+    if(out.y == -4096)  overflow_axes[n++] = 'Y';
+    if(out.z == -16384) overflow_axes[n++] = 'Z';
+    overflow_axes[n] = '\0';
 
-// ---------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------
-void print_message(const char* message){
-    serial_mutex.lock();
-    serial.printf("%s", message);
-    serial_mutex.unlock();
+    if(n > 0){
+        return READ_OVERFLOW;
+    }
+    return READ_OK;
 }
 
-bool write_register(uint8_t register_address, uint8_t value){
-    char write_data[2];
-    write_data[0] = static_cast<char>(register_address);
-    write_data[1] = static_cast<char>(value);
-    return i2c.write(BMM150_ADDR, write_data, 2) == 0;
-}
+// ---------------------------------------------------------------------------
+// THREAD 1: magnometer - handshake, then read X/Y/Z every 100ms
+// ---------------------------------------------------------------------------
 
-bool read_register(uint8_t register_address, uint8_t &value){
-    char reg = static_cast<char>(register_address);
-    char received_data = 0;
-
-    if (i2c.write(BMM150_ADDR, &reg, 1, true) != 0) {
-        return false;
-    }
-    if (i2c.read(BMM150_ADDR, &received_data, 1) != 0) {
-        return false;
-    }
-    value = static_cast<uint8_t>(received_data);
-    return true;
-}
-
-// Convert a two's-complement value with a specified bit width.
-int sign_extend(int value, int bit_count){
-    int sign_bit = 1 << (bit_count - 1);
-    int full_range = 1 << bit_count;
-    if ((value & sign_bit) != 0) {
-        value -= full_range;
-    }
-    return value;
-}
-
-// Keep an angle between 0 and 360 degrees.
-float normalize_heading(float heading){
-    while (heading < 0.0f)    heading += 360.0f;
-    while (heading >= 360.0f) heading -= 360.0f;
-    return heading;
-}
-
-// Simple LED helpers (active-low). Only used before the PWM ticker starts
-// and by the tilt thread for red.
-void led_on(uint32_t mask)  { OUTCLR = mask; }
-void led_off(uint32_t mask) { OUTSET = mask; }
-
-// Blink an LED 'count' times (blocking; used only by main during setup).
-void blink_led(uint32_t mask, int count, int on_ms, int off_ms){
-    for (int i = 0; i < count; i++) {
-        led_on(mask);
-        thread_sleep_for(on_ms);
-        led_off(mask);
-        thread_sleep_for(off_ms);
-    }
-}
-
-// ---------------------------------------------------------------------
-// Ticker callbacks
-// ---------------------------------------------------------------------
-// Runs every 100 ms. Only sets an event flag.
-void measurement_ticker_function(){
-    measurement_flags.set(MEASURE_EVENT);
-}
-
-// Software PWM for the blue and green LEDs (no printing or I2C in here).
-void pwm_ticker_function(){
-    pwm_count++;
-    if (pwm_count >= PWM_PERIOD) {
-        pwm_count = 0;
-    }
-
-    if (pwm_count < blue_on_counts) {
-        OUTCLR = LED_BLUE;
-    } else {
-        OUTSET = LED_BLUE;
-    }
-
-    if (pwm_count < green_on_counts) {
-        OUTCLR = LED_GREEN;
-    } else {
-        OUTSET = LED_GREEN;
-    }
-}
-
-// ---------------------------------------------------------------------
-// BMM150 driver
-// ---------------------------------------------------------------------
-// Initialize the BMM150 and verify the chip ID. Called ONLY from the
-// magnometer thread.
-bool initialize_BMM150(){
-    uint8_t chip_id = 0;
-    print_message("Starting BMM150 initialization...\r\n");
-
-    hs_power = 1;
-    thread_sleep_for(5);
-    i2c_pullup = 1;
-    thread_sleep_for(5);
-
-    // Suspend -> sleep.
-    if (!write_register(POWER_REG, 0x01)) {
-        print_message("ERROR: Could not enable BMM150 power.\r\n");
-        return false;
-    }
-    thread_sleep_for(5);
-
-    // Chip ID handshake.
-    if (!read_register(CHIP_ID_REG, chip_id)) {
-        print_message("ERROR: Could not read BMM150 Chip ID.\r\n");
-        return false;
-    }
-
-    serial_mutex.lock();
-    serial.printf("BMM150 Chip ID: 0x%02X\r\n", chip_id);
-    serial_mutex.unlock();
-
-    if (chip_id != EXPECTED_CHIP_ID) {
-        print_message("ERROR: Incorrect BMM150 Chip ID. Expected 0x32.\r\n");
-        return false;
-    }
-    print_message("SUCCESS: BMM150 Chip ID verified.\r\n");
-
-    if (!write_register(XY_REG, 0x04)) {
-        print_message("ERROR: Failed to configure X/Y measurements.\r\n");
-        return false;
-    }
-    if (!write_register(Z_REG, 0x07)) {
-        print_message("ERROR: Failed to configure Z measurements.\r\n");
-        return false;
-    }
-
-    // Normal mode, 10 Hz.
-    if (!write_register(MODE_REG, MODE_10HZ)) {
-        print_message("ERROR: Failed to set normal operating mode.\r\n");
-        return false;
-    }
-    thread_sleep_for(10);
-
-    print_message("BMM150 initialization complete.\r\n");
-    return true;
-}
-
-// Re-arm the sensor without repeating the handshake.
-void recover_BMM150(){
-    print_message("WARNING: Sensor stalled, re-arming.\r\n");
-    write_register(POWER_REG, 0x01);
-    thread_sleep_for(5);
-    write_register(MODE_REG, MODE_10HZ);
-    thread_sleep_for(10);
-}
-
-// Read the eight data bytes starting at register 0x42.
-// Returns false on an I2C error, stale data, or an overflow reading.
-// On overflow, last_overflow_axes tells which axes were flagged.
-bool read_BMM150(int &x, int &y, int &z){
-    static int overflow_total = 0;
-    char register_address = static_cast<char>(DATA_REG);
-    uint8_t raw[8] = {0};
-
-    if (i2c.write(BMM150_ADDR, &register_address, 1, true) != 0) {
-        print_message("ERROR: Could not select BMM150 data register.\r\n");
-        return false;
-    }
-    if (i2c.read(BMM150_ADDR, reinterpret_cast<char*>(raw), 8) != 0) {
-        print_message("ERROR: BMM150 data read failed.\r\n");
-        return false;
-    }
-
-    // Data-ready bit: 0 means no new sample (expected, not an error).
-    if ((raw[6] & 0x01) == 0) {
-        return false;
-    }
-
-    // X and Y: 13 bits. Z: 15 bits.
-    int raw_x = (static_cast<int>(raw[1]) << 5) | (static_cast<int>(raw[0]) >> 3);
-    int raw_y = (static_cast<int>(raw[3]) << 5) | (static_cast<int>(raw[2]) >> 3);
-    int raw_z = (static_cast<int>(raw[5]) << 7) | (static_cast<int>(raw[4]) >> 1);
-
-    x = sign_extend(raw_x, 13);
-    y = sign_extend(raw_y, 13);
-    z = sign_extend(raw_z, 15);
-
-    uint8_t axes = 0;
-    if (x == -4096)  axes |= OVF_X;
-    if (y == -4096)  axes |= OVF_Y;
-    if (z == -16384) axes |= OVF_Z;
-
-    if (axes != 0) {
-        last_overflow_axes = axes;
-        overflow_total++;
-
-        // Print the first overflow and then every Nth one.
-        if (overflow_total == 1 || (overflow_total % OVERFLOW_PRINT_EVERY) == 0) {
-            serial_mutex.lock();
-            serial.printf("WARNING: overflow on axis %s%s%s (count=%d). Reading rejected.\r\n",
-                          (axes & OVF_X) ? "X " : "",
-                          (axes & OVF_Y) ? "Y " : "",
-                          (axes & OVF_Z) ? "Z " : "",
-                          overflow_total);
-            serial_mutex.unlock();
+// median of 5 values: sort a copy, take the middle one.
+// one or two wild spikes land at the ends of the sorted list and get ignored
+#define MEDIAN_SIZE 5
+int16_t median5(const int16_t *values){
+    int16_t s[MEDIAN_SIZE];
+    for(int i = 0; i < MEDIAN_SIZE; i++) s[i] = values[i];
+    // simple insertion sort (only 5 items)
+    for(int i = 1; i < MEDIAN_SIZE; i++){
+        int16_t key = s[i];
+        int j = i - 1;
+        while(j >= 0 && s[j] > key){
+            s[j + 1] = s[j];
+            j--;
         }
-        return false;
+        s[j + 1] = key;
     }
-
-    return true;
+    return s[MEDIAN_SIZE / 2];
 }
 
-// ---------------------------------------------------------------------
-// Calibration (called from main() before the ticker/other threads start,
-// so main() is the only code using I2C while these run)
-// ---------------------------------------------------------------------
+void magnometer_task(){
+    // keep trying the handshake until it works (error checking)
+    while(!bmm150_init()){
+        SAFE_PRINT("Retrying BMM150 handshake in 1s...\r\n");
+        thread_sleep_for(1000);
+    }
+    sensor_ok = true;
 
-// STEP A: board flat and still -> Z baseline for the tilt test.
-bool calibrate_horizontal_position(){
+    int failures = 0;
+    MagData reading;
+
+    // the first readings after a soft reset can be garbage (we saw Y:866 and
+    // overflow flags), so throw a few away before anyone else sees them
+    for(int i = 0; i < 5; i++){
+        bmm150_read_xyz(reading);
+        thread_sleep_for(SAMPLE_PERIOD_MS - BMM150_MEASURE_MS);
+    }
+    SAFE_PRINT("Sensor warmed up, starting measurements\r\n");
+
+    // ---- filtering state ----
+    MagData last_good = {0, 0, 0};   // last value that was NOT an overflow, per axis
+    bool have_good = false;          // false until the first clean reading arrives
+
+    int16_t hist_x[MEDIAN_SIZE], hist_y[MEDIAN_SIZE], hist_z[MEDIAN_SIZE];
+    int hist_index = 0;              // where the next sample goes (circular buffer)
+    bool hist_full = false;          // need 5 samples before the median is valid
+
+    int filtered_count = 0;          // overflow samples patched since last report
+    int report_timer = 0;            // counts loops; report every 50 (= 5 seconds)
+
+    while(1){
+        ReadResult result = bmm150_read_xyz(reading);
+
+        if(result == READ_OK || result == READ_OVERFLOW){
+            failures = 0; // I2C worked either way
+
+            // FILTER 1: overflow patch. if an axis came back as its overflow
+            // code (-4096 / -16384), replace JUST that axis with its last good
+            // value. the other axes are real, so we keep them.
+            if(result == READ_OVERFLOW){
+                if(!have_good){
+                    // nothing good to substitute yet -> skip this sample
+                    thread_sleep_for(SAMPLE_PERIOD_MS - BMM150_MEASURE_MS);
+                    continue;
+                }
+                if(reading.x == -4096)  reading.x = last_good.x;
+                if(reading.y == -4096)  reading.y = last_good.y;
+                if(reading.z == -16384) reading.z = last_good.z;
+                filtered_count++;
+                // remember which axis overflowed (overflow_axes gets cleared
+                // on the next good read, so copy it for the 5s summary)
+                strncpy(last_overflow_axes, overflow_axes, sizeof(last_overflow_axes));
+            }
+            last_good = reading;
+            have_good = true;
+
+            // FILTER 2: median of the last 5 samples on each axis.
+            // removes single-sample spikes (like Y jumping while the board
+            // sits still) but still follows real, steady changes
+            hist_x[hist_index] = reading.x;
+            hist_y[hist_index] = reading.y;
+            hist_z[hist_index] = reading.z;
+            hist_index = (hist_index + 1) % MEDIAN_SIZE;
+            if(hist_index == 0) hist_full = true;
+
+            if(hist_full){
+                MagData filtered;
+                filtered.x = median5(hist_x);
+                filtered.y = median5(hist_y);
+                filtered.z = median5(hist_z);
+
+                data_mutex.lock();
+                latest = filtered;         // publish filtered reading
+                data_mutex.unlock();
+
+                // tell compass + tilt threads new data is ready
+                data_flags.set(COMPASS_DATA | TILT_DATA);
+            }
+
+            // short summary every 5s instead of a warning every 100ms
+            report_timer++;
+            if(report_timer >= 50){
+                if(filtered_count > 0){
+                    SAFE_PRINT("Note: filtered %d overflow samples (last: %s-axis) in the past 5s\r\n",
+                               filtered_count, last_overflow_axes);
+                }
+                filtered_count = 0;
+                report_timer = 0;
+            }
+        }
+        else{ // READ_FAILED
+            failures++;
+            if(failures >= MAX_I2C_FAILURES){
+                SAFE_PRINT("ERROR: %d failed reads in a row, re-initializing sensor\r\n", failures);
+                sensor_ok = false;
+                while(!bmm150_init()){
+                    thread_sleep_for(1000);
+                }
+                // discard post-reset garbage again
+                for(int i = 0; i < 5; i++){
+                    bmm150_read_xyz(reading);
+                    thread_sleep_for(SAMPLE_PERIOD_MS - BMM150_MEASURE_MS);
+                }
+                sensor_ok = true;
+                failures = 0;
+            }
+        }
+
+        // every 100ms total (the measurement itself already took ~15ms)
+        thread_sleep_for(SAMPLE_PERIOD_MS - BMM150_MEASURE_MS);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// turn a heading (0-360, 0 = North) into one of 8 compass directions
+// each direction owns a 45 degree slice centered on it
+// ---------------------------------------------------------------------------
+const char* heading_to_direction(float heading){
+    const char* names[8] = {"North", "North-East", "East", "South-East",
+                            "South", "South-West", "West", "North-West"};
+    int index = (int)((heading + 22.5f) / 45.0f) % 8;
+    return names[index];
+}
+
+// ---------------------------------------------------------------------------
+// THREAD 2: compass - heading -> LED brightness + printed direction
+// ---------------------------------------------------------------------------
+void compass_task(){
+    blue_led.period_ms(2);
+    green_led.period_ms(2);
+    set_brightness(blue_led, 0.0f);
+    set_brightness(green_led, 0.0f);
+
+    // ---- CALIBRATION PHASE (runs once at startup) ----
+    // While the board spins a full circle, Earth's field sweeps through every
+    // direction, so X and Y each swing between a min and a max.
+    //  - the CENTER of that range = offset caused by metal/parts on the board
+    //  - the SIZE of that range   = how sensitive that axis is
+    // After this phase the numbers are LOCKED, so noise later can't drag them.
+    int16_t x_min = 32767, x_max = -32768;
+    int16_t y_min = 32767, y_max = -32768;
+
+    SAFE_PRINT("\r\n=== COMPASS CALIBRATION ===\r\n");
+    SAFE_PRINT("Keep the board FLAT and spin it slowly in full circles for %d seconds\r\n",
+               CAL_SAMPLES / 10);
+
+    for(int i = 0; i < CAL_SAMPLES; i++){
+        data_flags.wait_any(COMPASS_DATA);
+        data_mutex.lock();
+        MagData m = latest;
+        data_mutex.unlock();
+
+        if(m.x < x_min) x_min = m.x;
+        if(m.x > x_max) x_max = m.x;
+        if(m.y < y_min) y_min = m.y;
+        if(m.y > y_max) y_max = m.y;
+
+        if(i % 10 == 0){ // countdown once per second
+            SAFE_PRINT("  calibrating... %d s left\r\n", (CAL_SAMPLES - i) / 10);
+        }
+    }
+
+    float x_offset = (x_max + x_min) / 2.0f;
+    float y_offset = (y_max + y_min) / 2.0f;
+    float x_radius = (x_max - x_min) / 2.0f;
+    float y_radius = (y_max - y_min) / 2.0f;
+
+    SAFE_PRINT("Calibration done: X range %d..%d, Y range %d..%d\r\n",
+               x_min, x_max, y_min, y_max);
+
+    // error check: if an axis barely moved, the board wasn't spun (or the axis
+    // is broken) -> heading can't be trusted. warn and avoid dividing by ~0
+    if(x_radius < MIN_CAL_RADIUS || y_radius < MIN_CAL_RADIUS){
+        SAFE_PRINT("WARNING: calibration range too small (X:%d Y:%d, need %d) - "
+                   "heading will be inaccurate. Reset and spin the board.\r\n",
+                   (int)x_radius, (int)y_radius, MIN_CAL_RADIUS);
+        if(x_radius < MIN_CAL_RADIUS) x_radius = MIN_CAL_RADIUS;
+        if(y_radius < MIN_CAL_RADIUS) y_radius = MIN_CAL_RADIUS;
+    }
+    SAFE_PRINT("=== CALIBRATION LOCKED ===\r\n\r\n");
+
+    const char* last_direction = "";
+    int print_counter = 0;
+
+    // smoothed X/Y: each new reading only moves the value 30% of the way,
+    // which filters out noise so the direction doesn't flicker at a boundary
+    float smooth_x = 0.0f, smooth_y = 0.0f;
+    bool first_sample = true;
+    const float SMOOTHING = 0.3f;
+
+    while(1){
+        data_flags.wait_any(COMPASS_DATA); // wait for new data (clears the flag)
+
+        data_mutex.lock();
+        MagData m = latest;
+        data_mutex.unlock();
+
+        // remove the offset, then scale each axis to the same size (-1..+1)
+        // so a weaker axis doesn't bend the heading
+        float x = (m.x - x_offset) / x_radius;
+        float y = (m.y - y_offset) / y_radius;
+
+        // low-pass filter (first sample just starts the filter)
+        if(first_sample){
+            smooth_x = x;
+            smooth_y = y;
+            first_sample = false;
+        }
+        else{
+            smooth_x = smooth_x + SMOOTHING * (x - smooth_x);
+            smooth_y = smooth_y + SMOOTHING * (y - smooth_y);
+        }
+        x = smooth_x;
+        y = smooth_y;
+
+        // heading in degrees, 0 = North, going clockwise
+        float heading = atan2f(y, x) * 180.0f / PI_F + HEADING_OFFSET_DEG;
+        while(heading < 0.0f)    heading += 360.0f;
+        while(heading >= 360.0f) heading -= 360.0f;
+
+        // brightness: cos(heading) = +1 at North, -1 at South
+        float north_ness = cosf(heading * PI_F / 180.0f);
+        float blue_brightness  = (1.0f + north_ness) / 2.0f; // 1.0 facing North
+        float green_brightness = (1.0f - north_ness) / 2.0f; // 1.0 facing South
+        set_brightness(blue_led,  blue_brightness);
+        set_brightness(green_led, green_brightness);
+
+        // convert to whole-number percentages for printing (+0.5 rounds)
+        int blue_pct  = (int)(blue_brightness  * 100.0f + 0.5f);
+        int green_pct = (int)(green_brightness * 100.0f + 0.5f);
+
+        // print when the direction changes, or once a second anyway
+        const char* direction = heading_to_direction(heading);
+        print_counter++;
+        if(direction != last_direction || print_counter >= 10){
+            // Mbed's minimal printf has no %f, so print whole numbers
+            SAFE_PRINT("Facing: %-10s  heading: %3d deg  | Blue: %3d%%  Green: %3d%%  (X:%d Y:%d Z:%d)\r\n",
+                       direction, (int)heading, blue_pct, green_pct, m.x, m.y, m.z);
+            last_direction = direction;
+            print_counter = 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// THREAD 3: tilt - learn "flat" Z, then blink red while tilted up
+// ---------------------------------------------------------------------------
+void tilt_task(){
+    red_off();
+
+    // Learn the normal (flat) orientation. Spinning a flat board does not change
+    // Z, but tilting it does, because Earth's field points steeply into the ground.
+    SAFE_PRINT("Tilt: keep the board FLAT for 2 seconds...\r\n");
     long z_sum = 0;
-    int successful_samples = 0;
-    int attempts = 0;
-
-    print_message("\r\nSTEP 1/2: Put the board FLAT and keep it STILL (about 2 s).\r\n");
-    thread_sleep_for(500);
-
-    while (successful_samples < Z_CAL_SAMPLES && attempts < Z_CAL_MAX_ATTEMPTS) {
-        int x = 0, y = 0, z = 0;
-
-        if (read_BMM150(x, y, z)) {
-            z_sum += z;
-            successful_samples++;
-        }
-
-        attempts++;
-        // Green blink = hold still.
-        if ((attempts % 2) == 0) led_on(LED_GREEN); else led_off(LED_GREEN);
-        thread_sleep_for(100);
+    for(int i = 0; i < BASELINE_SAMPLES; i++){
+        data_flags.wait_any(TILT_DATA);
+        data_mutex.lock();
+        z_sum += latest.z;
+        data_mutex.unlock();
     }
-    led_off(LED_GREEN);
+    int z_flat = (int)(z_sum / BASELINE_SAMPLES);
+    SAFE_PRINT("Tilt: flat baseline Z = %d\r\n", z_flat);
 
-    if (successful_samples < Z_CAL_MIN_VALID) {
-        serial_mutex.lock();
-        serial.printf("WARNING: Z baseline failed (%d valid readings). "
-                      "Tilt detection disabled.\r\n", successful_samples);
-        serial_mutex.unlock();
-        return false;
-    }
+    bool tilted = false;
+    bool led_state = false;
 
-    horizontal_z_baseline = static_cast<int>(z_sum / successful_samples);
+    while(1){
+        // wait for new data, but time out after 100ms so blinking keeps going
+        data_flags.wait_any_for(TILT_DATA, 100ms);
 
-    serial_mutex.lock();
-    serial.printf("Horizontal Z baseline: %d  (samples=%d)\r\n",
-                  horizontal_z_baseline, successful_samples);
-    serial_mutex.unlock();
-    return true;
-}
-
-// STEP B: slowly rotate the board flat through one circle.
-// Finishes automatically when no new min/max appears for SPIN_SETTLE_MS.
-bool calibrate_compass_offsets(){
-    int x_min = 0, x_max = 0, y_min = 0, y_max = 0;
-    int samples = 0;
-    int rejected = 0;
-    float filtered_x = 0.0f;
-    float filtered_y = 0.0f;
-    bool filter_ready = false;
-    int last_change_ms = 0;
-
-    print_message("\r\nSTEP 2/2: Slowly ROTATE the board FLAT through one full circle.\r\n");
-    print_message("(It stops by itself once you finish the circle.)\r\n");
-    thread_sleep_for(500);
-
-    int elapsed = 0;
-    while (elapsed < SPIN_MAX_TIME_MS) {
-        int x = 0, y = 0, z = 0;
-
-        if (read_BMM150(x, y, z)) {
-            if (!filter_ready) {
-                filtered_x = static_cast<float>(x);
-                filtered_y = static_cast<float>(y);
-                filter_ready = true;
-                x_min = x_max = static_cast<int>(filtered_x);
-                y_min = y_max = static_cast<int>(filtered_y);
-                last_change_ms = elapsed;
-            } else {
-                filtered_x += FILTER_ALPHA * (static_cast<float>(x) - filtered_x);
-                filtered_y += FILTER_ALPHA * (static_cast<float>(y) - filtered_y);
-            }
-
-            int fx = static_cast<int>(filtered_x);
-            int fy = static_cast<int>(filtered_y);
-            bool changed = false;
-
-            if (fx < x_min - SPIN_EXPAND_TOL) { x_min = fx; changed = true; }
-            if (fx > x_max + SPIN_EXPAND_TOL) { x_max = fx; changed = true; }
-            if (fy < y_min - SPIN_EXPAND_TOL) { y_min = fy; changed = true; }
-            if (fy > y_max + SPIN_EXPAND_TOL) { y_max = fy; changed = true; }
-
-            if (changed) {
-                last_change_ms = elapsed;
-            }
-            samples++;
-        } else {
-            rejected++;
-        }
-
-        // Blue blink = rotate.
-        if (((elapsed / 200) % 2) == 0) led_on(LED_BLUE); else led_off(LED_BLUE);
-
-        // Progress once per second.
-        if ((elapsed % 1000) == 0 && filter_ready) {
-            serial_mutex.lock();
-            serial.printf("  t=%2ds  X span=%d  Y span=%d  samples=%d\r\n",
-                          elapsed / 1000, x_max - x_min, y_max - y_min, samples);
-            serial_mutex.unlock();
-        }
-
-        thread_sleep_for(100);
-        elapsed += 100;
-
-        // Done: spun long enough, enough data, both axes swept, and nothing new lately.
-        if (filter_ready &&
-            elapsed >= SPIN_MIN_TIME_MS &&
-            samples >= SPIN_MIN_SAMPLES &&
-            (x_max - x_min) >= SPIN_MIN_SPAN &&
-            (y_max - y_min) >= SPIN_MIN_SPAN &&
-            (elapsed - last_change_ms) >= SPIN_SETTLE_MS) {
-            break;
-        }
-    }
-    led_off(LED_BLUE);
-
-    int x_span = x_max - x_min;
-    int y_span = y_max - y_min;
-
-    if (samples < SPIN_MIN_SAMPLES || x_span < SPIN_MIN_SPAN || y_span < SPIN_MIN_SPAN) {
-        serial_mutex.lock();
-        serial.printf("WARNING: Spin calibration failed. X span=%d  Y span=%d  "
-                      "(need %d on both, samples=%d, rejected=%d)\r\n",
-                      x_span, y_span, SPIN_MIN_SPAN, samples, rejected);
-        if (last_overflow_axes != 0) {
-            serial.printf("Hint: sensor reported overflow on %s%s%s. "
-                          "Move the board away from magnets/speakers/laptop edges.\r\n",
-                          (last_overflow_axes & OVF_X) ? "X " : "",
-                          (last_overflow_axes & OVF_Y) ? "Y " : "",
-                          (last_overflow_axes & OVF_Z) ? "Z " : "");
-        }
-        serial.printf("Using zero offsets; the compass may be inaccurate.\r\n");
-        serial_mutex.unlock();
-        return false;
-    }
-
-    MAG_X_OFFSET = (x_max + x_min) / 2.0f;
-    MAG_Y_OFFSET = (y_max + y_min) / 2.0f;
-
-    serial_mutex.lock();
-    serial.printf("Compass offsets: X=%d  Y=%d  (X span=%d, Y span=%d, samples=%d)\r\n",
-                  static_cast<int>(MAG_X_OFFSET), static_cast<int>(MAG_Y_OFFSET),
-                  x_span, y_span, samples);
-    serial_mutex.unlock();
-    return true;
-}
-
-// ---------------------------------------------------------------------
-// Threads
-// ---------------------------------------------------------------------
-// Performs the Chip ID handshake, then reads X, Y, Z every 100 ms.
-void magnometer_thread_function(){
-    print_message("Magnometer thread started.\r\n");
-
-    if (!initialize_BMM150()) {
-        measurement_flags.set(INIT_FAILURE);
-        return;
-    }
-
-    measurement_flags.set(INIT_SUCCESS);
-    int stale_count = 0;
-
-    while (true) {
-        uint32_t flags = measurement_flags.wait_any(MEASURE_EVENT);
-
-        if ((flags & osFlagsError) || (flags & MEASURE_EVENT) == 0) {
-            print_message("ERROR: Measurement event wait failed.\r\n");
+        if(!sensor_ok){
+            red_off();
             continue;
         }
 
-        int x = 0, y = 0, z = 0;
-
-        if (read_BMM150(x, y, z)) {
-            stale_count = 0;
-
-            data_mutex.lock();
-            latest_data.x = x;
-            latest_data.y = y;
-            latest_data.z = z;
-            latest_data.valid = true;
-            data_mutex.unlock();
-
-            serial_mutex.lock();
-            serial.printf("Magnetic field - X: %d  Y: %d  Z: %d\r\n", x, y, z);
-            serial_mutex.unlock();
-        } else {
-            stale_count++;
-            if (stale_count >= STALE_LIMIT) {
-                recover_BMM150();
-                stale_count = 0;
-            }
-        }
-    }
-}
-
-// Convert X/Y into a heading and one of eight compass directions.
-void calculate_compass_direction(int x, int y, float &heading, const char* &direction){
-    float corrected_x = static_cast<float>(x) - MAG_X_OFFSET;
-    float corrected_y = static_cast<float>(y) - MAG_Y_OFFSET;
-
-    heading = atan2f(corrected_y, corrected_x) * 180.0f / PI_VALUE;
-    heading += HEADING_OFFSET_DEG;
-    heading = normalize_heading(heading);
-
-    int direction_index = static_cast<int>((heading + 22.5f) / 45.0f) % 8;
-
-    static const char* directions[8] = {
-        "North", "North-East", "East", "South-East",
-        "South", "South-West", "West", "North-West"
-    };
-    direction = directions[direction_index];
-}
-
-// Blue is brightest facing North; green is brightest facing South.
-void led_thread_function(){
-    print_message("LED/compass thread started.\r\n");
-    const char* previous_direction = "";
-    int previous_index = -1;
-    int log_timer_ms = 0;
-    float filtered_x = 0.0f;
-    float filtered_y = 0.0f;
-    bool filter_ready = false;
-
-    while (true) {
-        int x = 0;
-        int y = 0;
-        bool valid = false;
-
         data_mutex.lock();
-        x = latest_data.x;
-        y = latest_data.y;
-        valid = latest_data.valid;
+        int z = latest.z;
         data_mutex.unlock();
 
-        if (valid) {
-            if (!filter_ready) {
-                filtered_x = static_cast<float>(x);
-                filtered_y = static_cast<float>(y);
-                filter_ready = true;
-            } else {
-                filtered_x += FILTER_ALPHA * (x - filtered_x);
-                filtered_y += FILTER_ALPHA * (y - filtered_y);
-            }
+        int difference = abs(z - z_flat);
 
-            float heading = 0.0f;
-            const char* direction = "Unknown";
-            calculate_compass_direction(static_cast<int>(filtered_x),
-                                        static_cast<int>(filtered_y),
-                                        heading, direction);
-
-            // Angular distance from North / South (0 to 180 degrees).
-            float from_north = (heading <= 180.0f) ? heading : (360.0f - heading);
-            float from_south = 180.0f - from_north;
-
-            // Both LEDs fade to off at 90 degrees from their direction.
-            float north_strength = 1.0f - (from_north / 90.0f);
-            float south_strength = 1.0f - (from_south / 90.0f);
-            if (north_strength < 0.0f) north_strength = 0.0f;
-            if (south_strength < 0.0f) south_strength = 0.0f;
-
-            blue_on_counts  = static_cast<uint32_t>(north_strength * PWM_PERIOD);
-            green_on_counts = static_cast<uint32_t>(south_strength * PWM_PERIOD);
-
-            if (BRIGHTNESS_LOG_INTERVAL_MS > 0) {
-                log_timer_ms += 50;
-
-                if (log_timer_ms >= BRIGHTNESS_LOG_INTERVAL_MS) {
-                    log_timer_ms = 0;
-
-                    serial_mutex.lock();
-                    serial.printf("BRIGHTNESS: X=%d Y=%d Heading=%d | "
-                                  "Blue=%d%% (%d/%d)  Green=%d%% (%d/%d)\r\n",
-                                  static_cast<int>(filtered_x - MAG_X_OFFSET),
-                                  static_cast<int>(filtered_y - MAG_Y_OFFSET),
-                                  static_cast<int>(heading),
-                                  static_cast<int>(north_strength * 100.0f),
-                                  static_cast<int>(blue_on_counts),
-                                  static_cast<int>(PWM_PERIOD),
-                                  static_cast<int>(south_strength * 100.0f),
-                                  static_cast<int>(green_on_counts),
-                                  static_cast<int>(PWM_PERIOD));
-                    serial_mutex.unlock();
-                }
-            }
-
-            // Hysteresis on the printed direction.
-            int new_index = static_cast<int>((heading + 22.5f) / 45.0f) % 8;
-
-            if (previous_index >= 0 && new_index != previous_index) {
-                float center = previous_index * 45.0f;
-                float diff = heading - center;
-                if (diff > 180.0f)  diff -= 360.0f;
-                if (diff < -180.0f) diff += 360.0f;
-                if (diff < 0.0f)    diff = -diff;
-                if (diff < 22.5f + DIRECTION_HYSTERESIS_DEG) {
-                    new_index = previous_index;
-                }
-            }
-
-            static const char* names[8] = {
-                "North", "North-East", "East", "South-East",
-                "South", "South-West", "West", "North-West"
-            };
-            direction = names[new_index];
-            previous_index = new_index;
-
-            if (direction != previous_direction) {
-                serial_mutex.lock();
-                serial.printf("Direction: %s  Heading: %d degrees\r\n",
-                              direction, static_cast<int>(heading));
-                serial_mutex.unlock();
-                previous_direction = direction;
-            }
+        // hysteresis: must go past the threshold to trip, and come back under
+        // 60% of it to clear, so the LED doesn't flicker right at the edge
+        if(!tilted && difference > TILT_THRESHOLD){
+            tilted = true;
+            SAFE_PRINT("!!! WARNING: board is TILTED UP - return it to flat !!! (Z:%d flat:%d)\r\n", z, z_flat);
         }
-        thread_sleep_for(50);
-    }
-}
+        else if(tilted && difference < (TILT_THRESHOLD * 6) / 10){
+            tilted = false;
+            red_off();
+            SAFE_PRINT("Board is back to horizontal\r\n");
+        }
 
-// Tilt detection: current Z vs. the horizontal baseline.
-void tilt_thread_function(){
-    print_message("Tilt thread started.\r\n");
-    bool was_tilted = false;
-
-    while (true) {
-        int current_z = 0;
-        bool valid = false;
-
-        data_mutex.lock();
-        current_z = latest_data.z;
-        valid = latest_data.valid;
-        data_mutex.unlock();
-
-        if (valid && tilt_enabled) {
-            int z_difference = current_z - horizontal_z_baseline;
-            if (z_difference < 0) {
-                z_difference = -z_difference;
-            }
-
-            // Hysteresis: enter at TILT_THRESHOLD, leave below TILT_CLEAR_THRESHOLD.
-            bool tilted_up;
-            if (was_tilted) {
-                tilted_up = (z_difference > TILT_CLEAR_THRESHOLD);
-            } else {
-                tilted_up = (z_difference > TILT_THRESHOLD);
-            }
-
-            if (tilted_up) {
-                if (!was_tilted) {
-                    print_message("ALERT: Board tilt detected! Return board to horizontal.\r\n");
-                }
-                // Blink red: on, wait, off, wait.
-                led_on(LED_RED);
-                thread_sleep_for(250);
-                led_off(LED_RED);
-                thread_sleep_for(250);
-            } else {
-                led_off(LED_RED);
-                if (was_tilted) {
-                    print_message("Board returned to horizontal position.\r\n");
-                }
-                thread_sleep_for(100);
-            }
-            was_tilted = tilted_up;
-        } else {
-            led_off(LED_RED);
-            thread_sleep_for(100);
+        if(tilted){
+            led_state = !led_state;           // blink: toggle every ~100ms
+            if(led_state) red_on(); else red_off();
         }
     }
 }
 
-// ---------------------------------------------------------------------
-// MAIN
-// ---------------------------------------------------------------------
-int main(){
-    hs_power = 1;
-    i2c_pullup = 1;
-    i2c.frequency(100000);
-    thread_sleep_for(1000);
+// ---------------------------------------------------------------------------
+// main() runs in its own thread in the OS
+// ---------------------------------------------------------------------------
+int main()
+{
+    red_off();
+    i2c_pullup = 1;          // turn on the I2C pull-up resistors (hint #1)
+    sensor_power = 1;        // turn on the sensors via P0.22 (hint #1)
+    i2c.frequency(100000);   // 100kHz standard I2C
+    thread_sleep_for(1000);  // let the sensors + USB serial come up
 
-    DIRSET = LED_BLUE | LED_GREEN | LED_RED;
-    OUTSET = LED_BLUE | LED_GREEN | LED_RED;   // all LEDs off (active-low)
+    SAFE_PRINT("Midterm Magnometer started\r\n");
 
-    print_message("\r\n====================================\r\n");
-    print_message(" BMM150 MAGNETOMETER MIDTERM PROGRAM\r\n");
-    print_message("====================================\r\n");
+    magnometer_thread.start(magnometer_task);
+    compass_thread.start(compass_task);
+    tilt_thread.start(tilt_task);
 
-    // Start the magnometer thread first: it does the handshake.
-    if (magnometer.start(magnometer_thread_function) != osOK) {
-        print_message("FATAL ERROR: Could not start magnometer thread.\r\n");
-        while (true) {
-            thread_sleep_for(1000);
-        }
-    }
-
-    // Wait (up to 3 s) for the handshake result.
-    uint32_t init_result = measurement_flags.wait_any_for(
-        INIT_SUCCESS | INIT_FAILURE, 3000ms);
-
-    if ((init_result & osFlagsError) || (init_result & INIT_FAILURE)) {
-        print_message("FATAL ERROR: Sensor initialization failed.\r\n");
-        print_message("Check I2C pins, power, pull-ups, and sensor connection.\r\n");
-        while (true) {
-            thread_sleep_for(1000);
-        }
-    }
-
-    // ---- Guided calibration (ticker not attached yet; main owns I2C) ----
-    print_message("\r\n*** CALIBRATION: keep the board away from magnets, speakers, "
-                  "and laptop edges. ***\r\n");
-
-    bool z_ok = calibrate_horizontal_position();
-    if (z_ok) {
-        horizontal_z_baseline = horizontal_z_baseline;   // already set
-        tilt_enabled = true;
-    }
-
-    bool spin_ok = calibrate_compass_offsets();
-
-    // Final status: 3 green blinks = everything OK, long red = something failed.
-    if (z_ok && spin_ok) {
-        print_message("CALIBRATION COMPLETE.\r\n");
-        blink_led(LED_GREEN, 3, 200, 200);
-    } else {
-        print_message("CALIBRATION INCOMPLETE (see warnings above). Continuing anyway.\r\n");
-        led_on(LED_RED);
-        thread_sleep_for(1500);
-        led_off(LED_RED);
-    }
-
-    // Start the compass/LED thread and the tilt thread.
-    if (ledThread.start(led_thread_function) != osOK) {
-        print_message("FATAL ERROR: Could not start LED thread.\r\n");
-        while (true) {
-            thread_sleep_for(1000);
-        }
-    }
-
-    if (tiltThread.start(tilt_thread_function) != osOK) {
-        print_message("FATAL ERROR: Could not start tilt thread.\r\n");
-        while (true) {
-            thread_sleep_for(1000);
-        }
-    }
-
-    measurement_ticker.attach(&measurement_ticker_function, 100ms);
-    pwm_ticker.attach(&pwm_ticker_function, 1ms);
-
-    print_message("All threads started successfully.\r\n");
-    print_message("Program is running. Keep the board horizontal for compass testing.\r\n");
-
-    while (true) {
-        thread_sleep_for(1000);
+    while(1){
+        thread_sleep_for(1000); // keep main alive forever
     }
 }
